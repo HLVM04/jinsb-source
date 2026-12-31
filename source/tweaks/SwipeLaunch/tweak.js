@@ -11,7 +11,7 @@ const LIFT = 0.8, OVERPULL = 30;  // icon lift per point, and the most beyond RE
 const START_SCALE = 0.8, TRACKED_SCALE = 0.93;
 const EXIT_LIFT = 24, EXIT_SCALE = 0.88;
 const REVEAL_BLUR = 3, DISSOLVE_BLUR = 8, LABEL_BLUR = 3;
-const SETTLE = [0.42, 0.78], ARM = [0.3, 0.72], EXIT = [0.3, 1], BADGE = [0.4, 0.8];  // response, damping ratio
+const SETTLE = [0.42, 0.78], ARM = [0.3, 0.72], EXIT = [0.3, 1], QUICK = [0.2, 1], BADGE = [0.4, 0.8];  // response, damping ratio
 const TY = "sublayerTransform.translation.y", SCALE = "sublayerTransform.scale";
 const BLUR = "filters.gaussianBlur.inputRadius", OPACITY = "opacity";
 const PREFIX = "SwipeLaunch-", NAME = PREFIX + Date.now(), TAP = NAME + "-tap";  // recognizers of this run
@@ -131,11 +131,17 @@ function attachAll() {
 // seconds (locking the phone, switching apps). jinsb puts its hooks back after
 // that, but not this, so the recognizers would stay off for good.
 function revive() {
-  if (!on || live) return;
+  if (!on) return;
+  if (live) {
+    // Home without the app closing into its icon, as from the app switcher.
+    if (live.phase === "open" && onHomeScreen(false)) turnBack(live);
+    if (live.phase !== "open") return;
+  }
   let count = 0;
   for (const g of editing ? recognizers.concat(taps) : recognizers) if (!g.isEnabled()) { g.call("setEnabled:", true); count++; }
   if (!count) return;
   log("swiping is back on");
+  if (live) end(live);
   // SpringBoard also took the badges and their cutouts off.
   if (editing) for (const b in badges) { const x = badges[b]; x.view.call("setHidden:", false); if (x.shown) x.imageLayer.call("setMask:", x.cutout); }
 }
@@ -145,14 +151,15 @@ function revive() {
 // Springs `key` from one value to another. The caller sets the layer's own value.
 // Layers copy an animation they are given, so one of a kind is used again and again.
 const springs = {};
-function spring(layer, key, from, to, parameters, velocity = 0) {
-  const [response, damping] = parameters, kind = key + parameters;
+function spring(layer, key, from, to, parameters, velocity = 0, stays = false) {
+  const [response, damping] = parameters, kind = key + parameters + stays;
   let s = springs[kind];
   if (!s) {
     const a = cls("CASpringAnimation").call("animationWithKeyPath:", key);
     a.call("setStiffness:", (2 * Math.PI / response) ** 2);
     a.call("setDamping:", 4 * Math.PI * damping / response);
     a.call("setDuration:", a.settlingDuration());
+    if (stays) { a.call("setFillMode:", "both"); a.call("setRemovedOnCompletion:", false); }
     s = springs[kind] = { a, velocity: 0 };
   }
   s.a.call("setFromValue:", from);
@@ -165,6 +172,9 @@ function move(layer, key, from, to, parameters, velocity) {
   spring(layer, key, from, to, parameters, velocity);
   set(layer, key, to);
 }
+// Springs to a value and stays there, while the layer's own value is the normal one:
+// taking the animations off is all it takes to put it back.
+function hold(layer, key, from, to, parameters, velocity) { spring(layer, key, from, to, parameters, velocity, true); }
 // What is on screen right now, in the middle of a spring.
 function current(layer, key) {
   const now = layer.presentationLayer() || layer;
@@ -182,7 +192,6 @@ function part(view) {
   }
   return { view, layer, blurs };
 }
-function blur(p, from, to) { if (p.blurs) move(p.layer, BLUR, from, to, ARM); }
 
 // ---- edit mode
 
@@ -471,23 +480,38 @@ function distanceFor(lift) {
 
 function begin(view) {
   const bundle = bundleOf(view), second = pairs[bundle];
-  if (live && live.settling && live.bundle === bundle && live.second === second) { grab(live); return; }
+  if (live && live.phase === "settling" && live.bundle === bundle && live.second === second) { grab(live); return; }
   if (live) end(live);
-  const icon = modelFor(view).call("applicationIconForBundleIdentifier:", second);
   const image = part(view.imageContainerView() || view.iconImageView());
   const s = {
     view, bundle, second, image, label: part(view.labelView()), alpha: image.view.alpha(), labelAlpha: view.iconLabelAlpha(),
     z: view.layer().zPosition(), start: 0, lift: 0, scale: START_SCALE, revealAlpha: 0, revealBlur: REVEAL_BLUR,
-    armed: false, launching: false, settling: false, turn: 0, reveal: null,
+    armed: false, phase: "swiping", turn: 0, reveal: null,
   };
   live = s;
   view.layer().call("setZPosition:", Math.max(s.z, 1));   // over the icons above it
   haptic.prepare();
-  if (!icon) { log(second, "is not on the Home Screen"); return; }
+  Object.assign(s, revealFor(view, bundle, second));
+  if (!s.reveal) { log(second, "is not on the Home Screen"); return; }
+  // Should jinsb be closed now, SpringBoard takes everything off by itself.
+  whenGone(image.layer, "removeAllAnimations", 0);
+  if (s.label) whenGone(s.label.layer, "removeAllAnimations", 0);
+  view.call("insertSubview:atIndex:", s.reveal, 0);
+}
 
-  // The second app's icon, laid out exactly like the one it sits under.
-  const r = cls("SBIconView").alloc().call("initWithConfigurationOptions:listLayoutProvider:", view.configurationOptions(), view.listLayoutProvider());
-  r.call("setUserInteractionEnabled:", false);
+// The second app's icon, laid out exactly like the one it sits under. It is kept
+// for the next swipe on the same icon, which then starts at once.
+const reveals = {};
+function revealFor(view, bundle, second) {
+  let k = reveals[bundle];
+  if (!k) {
+    const r = cls("SBIconView").alloc().call("initWithConfigurationOptions:listLayoutProvider:", view.configurationOptions(), view.listLayoutProvider());
+    r.call("setUserInteractionEnabled:", false);
+    whenGone(r, "setHidden:", 1);
+    k = { reveal: r, second: null };
+  }
+  const r = k.reveal;
+  r.call("setHidden:", false);
   r.call("setLocation:", view.location());
   r.call("setIconImageCache:", view.iconImageCache());
   // Before it has an icon: it would otherwise start out in the style of iOS itself.
@@ -496,16 +520,23 @@ function begin(view) {
   r.call("setLabelHidden:", view.isLabelHidden());
   r.call("setAllowsLabelArea:", view.allowsLabelArea());
   r.call("setIconImageInfo:", view.iconImageInfo());
-  r.call("setIcon:", icon);
+  if (k.second !== second) {
+    const icon = modelFor(view).call("applicationIconForBundleIdentifier:", second);
+    if (!icon) return {};
+    r.call("setIcon:", icon);
+    k.second = second;
+    k.under = part(r.imageContainerView() || r.iconImageView());
+    k.underLabel = part(r.labelView());
+    reveals[bundle] = k;
+  }
   r.call("setFrame:", view.bounds());
-  s.reveal = r;
-  s.under = part(r.imageContainerView() || r.iconImageView());
-  s.under.view.call("setAlpha:", 0);
-  set(s.under.layer, SCALE, START_SCALE);
-  if (s.under.blurs) set(s.under.layer, BLUR, REVEAL_BLUR);
+  still(k.under.layer, SCALE, OPACITY, BLUR);
+  k.under.view.call("setAlpha:", 0);
+  set(k.under.layer, SCALE, START_SCALE);
+  if (k.under.blurs) set(k.under.layer, BLUR, REVEAL_BLUR);
+  if (k.underLabel) still(k.underLabel.layer, OPACITY, BLUR);
   r.call("setIconLabelAlpha:", 0);
-  s.underLabel = part(r.labelView());
-  view.call("insertSubview:atIndex:", r, 0);
+  return { reveal: r, under: k.under, underLabel: k.underLabel };
 }
 
 // Ends the press the swipe grew out of, so that it neither opens the icon's menu
@@ -520,10 +551,10 @@ function cancelPress(view) {
 
 // Picks up an icon that is still settling back, where it is.
 function grab(s) {
-  s.settling = false;
+  s.phase = "swiping";
   s.turn++;
   s.start = distanceFor(-current(s.image.layer, TY));
-  still(s.image.layer, TY);
+  still(s.image.layer, TY, SCALE);
   if (s.reveal) still(s.under.layer, SCALE, OPACITY, BLUR);
   s.scale = s.revealAlpha = s.revealBlur = -1;       // set all of them again
   track(s, s.start);
@@ -545,68 +576,154 @@ function track(s, distance) {
 }
 
 // Past the threshold the second icon springs into place, the lifted one dissolves
-// and the label turns into the second app's name.
+// and the label turns into the second app's name. And back.
 function arm(s, armed) {
   const quick = s.armedAt && Date.now() - s.armedAt < 500;    // the last change is still under way
   const from = (p, key, value) => quick ? current(p.layer, key) : value;
+  const show = armed ? hold : spring;
+  const on = armed ? 1 : 0, off = 1 - on;
   s.armed = armed;
   s.armedAt = Date.now();
-  const on = armed ? 1 : 0, off = 1 - on;
   spring(s.under.layer, SCALE, from(s.under, SCALE, armed ? Math.max(s.scale, START_SCALE) : 1), armed ? 1 : TRACKED_SCALE, ARM);
-  spring(s.image.layer, OPACITY, from(s.image, OPACITY, s.alpha * on), s.alpha * off, ARM);
-  s.image.view.call("setAlpha:", s.alpha * off);
-  blur(s.image, from(s.image, BLUR, DISSOLVE_BLUR * off), DISSOLVE_BLUR * on);
-  for (const [view, label, hidden, shown] of [[s.view, s.label, on, s.labelAlpha], [s.reveal, s.underLabel, off, 1]]) {
-    if (label) {
-      spring(label.layer, OPACITY, from(label, OPACITY, shown * hidden), shown * (1 - hidden), ARM);
-      blur(label, from(label, BLUR, LABEL_BLUR * (1 - hidden)), LABEL_BLUR * hidden);
-    }
-    view.call("setIconLabelAlpha:", shown * (1 - hidden));
+  show(s.image.layer, OPACITY, from(s.image, OPACITY, s.alpha * on), s.alpha * off, ARM);
+  if (s.image.blurs) show(s.image.layer, BLUR, from(s.image, BLUR, DISSOLVE_BLUR * off), DISSOLVE_BLUR * on, ARM);
+  if (s.label) {
+    show(s.label.layer, OPACITY, from(s.label, OPACITY, s.labelAlpha * on), s.labelAlpha * off, ARM);
+    if (s.label.blurs) show(s.label.layer, BLUR, from(s.label, BLUR, LABEL_BLUR * off), LABEL_BLUR * on, ARM);
   }
+  if (s.underLabel) {
+    spring(s.underLabel.layer, OPACITY, from(s.underLabel, OPACITY, off), on, ARM);
+    if (s.underLabel.blurs) move(s.underLabel.layer, BLUR, from(s.underLabel, BLUR, LABEL_BLUR * on), LABEL_BLUR * off, ARM);
+  }
+  s.reveal.call("setIconLabelAlpha:", on);
 }
+
+// The speed of a spring, in its own terms: of the way it has to go, a second.
+const speedOf = (velocity, way) => Math.abs(way) > 1 ? Math.max(-30, Math.min(30, velocity / way)) : 0;
 
 // Back to where it was, with the finger's speed (points a second, upward).
 function settle(s, velocity) {
-  const speed = s.lift > 1 ? Math.max(-30, Math.min(30, -velocity * LIFT / s.lift)) : 0;
-  s.settling = true;
+  s.phase = "settling";
   if (s.armed) arm(s, false);
-  move(s.image.layer, TY, -s.lift, 0, SETTLE, speed);
+  move(s.image.layer, TY, -s.lift, 0, SETTLE, speedOf(-velocity * LIFT, s.lift));
   if (s.reveal) {
     move(s.under.layer, SCALE, s.scale, START_SCALE, SETTLE);
-    spring(s.under.layer, OPACITY, s.revealAlpha, 0, SETTLE);
+    // Solid for most of the way, until the original covers it: more than 1 is 1.
+    spring(s.under.layer, OPACITY, 3 * clamp(s.lift / (REVEAL * LIFT)), 0, SETTLE);
     s.under.view.call("setAlpha:", 0);
     if (s.under.blurs) move(s.under.layer, BLUR, s.revealBlur, REVEAL_BLUR, SETTLE);
   }
+  endAfter(s, 0.7);
+}
+function endAfter(s, seconds) {
   const turn = ++s.turn;
-  after(0.7, () => { if (turn === s.turn) end(s); });
+  after(seconds, () => { if (turn === s.turn) end(s); });
 }
 
-function launch(s) {
+function launch(s, velocity) {
+  s.phase = "launching";
   if (!s.armed) arm(s, true);
-  s.launching = true;
-  // The open animation starts from the revealed icon: it has to be in place.
-  still(s.under.layer, SCALE, OPACITY, BLUR);
-  set(s.under.layer, SCALE, 1);
+  // The second icon has to be in place by the time the app grows out of it, about a
+  // tenth of a second from now. After a flick it has some way to go.
+  if (s.scale < 1) {
+    move(s.under.layer, SCALE, s.scale, 1, QUICK);
+    spring(s.under.layer, OPACITY, s.revealAlpha, 1, QUICK);
+    if (s.under.blurs) spring(s.under.layer, BLUR, s.revealBlur, 0, QUICK);
+  }
   s.under.view.call("setAlpha:", 1);
   if (s.under.blurs) set(s.under.layer, BLUR, 0);
-  move(s.image.layer, TY, -s.lift, -s.lift - EXIT_LIFT, EXIT);
-  move(s.image.layer, SCALE, 1, EXIT_SCALE, EXIT);
+  // The lifted icon flies on, as fast as the finger let go of it.
+  hold(s.image.layer, TY, -s.lift, -s.lift - EXIT_LIFT, EXIT, Math.min(12, speedOf(velocity * LIFT, EXIT_LIFT)));
+  hold(s.image.layer, SCALE, 1, EXIT_SCALE, EXIT);
+  set(s.image.layer, TY, 0);
   log("opening", s.second);
   // SpringBoard is waiting for the gesture's action; let it finish first.
   after(0, () => cls("UIApplication").sharedApplication().call("launchApplicationWithIdentifier:suspended:", s.second, false));
-  after(1.2, () => end(s));       // the app covers the Home Screen by then
+  // Without an animation from the icon (switched off, Reduce Motion) or without the app.
+  const turn = ++s.turn;
+  after(1, () => { if (turn === s.turn && s.phase === "launching") turnBack(s); });
+}
+
+function onHomeScreen(otherwise) {
+  try { return !!cls("UIApplication").sharedApplication().isShowingHomescreen(); } catch (e) { return otherwise; }
+}
+
+// SpringBoard hides an icon while an app opens from it or closes into it. While the
+// app is open its icon keeps the place, so that the app closes into it at any time.
+function iconHidden(s, hidden) {
+  const turn = ++s.turn;
+  if (hidden) {
+    s.phase = "moving";
+    s.moves = (s.moves || 0) + 1;
+    // Never heard of again, or the finger is still holding the app: see revive().
+    after(4, () => { if (turn === s.turn && s.phase === "moving") s.phase = "open"; });
+    if (s.moves > 1) after(0.2, () => watchLanding(s, turn));
+    return;
+  }
+  after(0, () => {
+    if (turn !== s.turn || !/moving|open/.test(s.phase)) return;
+    if (onHomeScreen(s.moves > 1)) turnBack(s); else s.phase = "open";
+  });
+}
+
+// The last third of the way home is a spring dying out, which nobody sees. SpringBoard
+// moves a copy of the icon and shows the real one only after that; this does it as
+// soon as the copy is in its place.
+function watchLanding(s, turn) {
+  if (turn !== s.turn || s.phase !== "moving" || !s.copy) return;
+  try {
+    if (!s.flying) {
+      for (let v = s.copy; v && !s.flying; v = v.superview()) if (String(v["class"]()) === "SBFluidSwitcherSpaceOverlayAccessoryView") s.flying = v;
+      if (!s.flying) return;
+      s.home = s.under.view.call("convertRect:toView:", s.under.view.bounds(), null);
+      // The app's window, shrunk around the copy, is a neighbour. Its rim shows.
+      s.shrunk = null;
+      for (const group of s.flying.superview().superview().subviews())
+        for (const v of group.subviews())
+          if (String(v["class"]()) === "SBReusableSnapshotItemContainer" && v.frame().every((x, i) => Math.abs(x - s.home[i]) < 2)) s.shrunk = v;
+    }
+    const now = s.flying.layer().presentationLayer(), frame = now ? now.frame() : null;
+    if (!frame || frame.some((x, i) => Math.abs(x - s.home[i]) > 1.5)) { after(0.02, () => watchLanding(s, turn)); return; }
+    s.phase = "settling";
+    s.reveal.call("setIconContentHidden:", false);
+    const blank = cls("CABasicAnimation").call("animationWithKeyPath:", OPACITY);
+    blank.call("setFromValue:", 0);
+    blank.call("setToValue:", 0);
+    blank.call("setDuration:", 0.6);
+    // The copy is drawn through a portal, which shows its insides whatever is done to
+    // the views around it.
+    s.landing = s.copy.subviews().concat(s.shrunk || []).map(v => v.layer());
+    for (const layer of s.landing) layer.call("addAnimation:forKey:", blank, "SwipeLaunch.blank");
+    turnBack(s);
+  } catch (e) { log("landing:", String(e)); }       // SpringBoard's own signal will do
+}
+// SpringBoard is done with the copy, which it uses again.
+function landed(s) {
+  if (!s.landing) return;
+  for (const layer of s.landing) layer.call("removeAnimationForKey:", "SwipeLaunch.blank");
+  s.landing = null;
+}
+
+// The app is back in its icon: this turns into the original again, which comes down
+// the way it left.
+function turnBack(s) {
+  s.phase = "settling";
+  s.lift = REVEAL * LIFT;
+  s.scale = s.revealAlpha = 1;
+  s.revealBlur = 0;
+  s.armedAt = 0;
+  spring(s.image.layer, SCALE, EXIT_SCALE, 1, SETTLE);
+  settle(s, 0);
 }
 
 // Puts the icon back as it was.
 function end(s) {
-  if (s.ended) return;
-  s.ended = true;
+  if (s.phase === "ended") return;
+  s.phase = "ended";
+  landed(s);
   if (live === s) live = null;
   still(s.image.layer, TY, SCALE, OPACITY, BLUR);
   set(s.image.layer, TY, 0);
-  set(s.image.layer, SCALE, 1);
-  s.image.view.call("setAlpha:", s.alpha);
-  s.view.call("setIconLabelAlpha:", s.labelAlpha);
   if (s.label) still(s.label.layer, OPACITY, BLUR);
   for (const p of [s.image, s.label]) if (p && p.blurs) p.layer.call("setFilters:", null);
   s.view.layer().call("setZPosition:", s.z);
@@ -639,7 +756,7 @@ hook("SBIconView", "gestureRecognizerShouldBegin:", (self, orig, g) => {
     return x > 14 || y > 14;         // the delete button
   }
   if (name !== NAME) return orig();
-  if (live && live.launching) return false;
+  if (live && (live.phase === "launching" || live.phase === "moving")) return false;
   // Not asking isShowingContextMenu: it is true from the start of a press. Once the
   // menu is really open, iOS has taken the touch away from here.
   // The direction is the velocity's: the translation starts over here, often at 0.
@@ -666,13 +783,13 @@ hook("SBIconView", ACTION, (self, orig, g) => {
       cancelPress(self);
       // Measured from here, so the icon does not jump to the finger.
       g.call("setTranslation:inView:", [0, 0], self);
-    } else if (live && !live.launching) {
+    } else if (live && live.phase === "swiping") {
       const distance = Math.max(0, live.start - g.call("translationInView:", self)[1]);
       if (state === 2) track(live, distance);
       else if (state === 3 && live.reveal) {
         // Where a flick would carry the icon counts, not just where it was let go.
         const velocity = -g.call("velocityInView:", self)[1];
-        if (distance + velocity * 0.099 >= REVEAL) launch(live); else settle(live, velocity);
+        if (distance + velocity * 0.099 >= REVEAL) launch(live, velocity); else settle(live, velocity);
       } else if (state > 2) settle(live, 0);
     }
   } catch (e) {
@@ -681,15 +798,30 @@ hook("SBIconView", ACTION, (self, orig, g) => {
   }
 });
 
-// The open animation asks for the app's icon view here. Hooked at the first
-// swipe: from then on every app that opens passes through this.
+// The animations of an app ask for its icon view here. Hooked at the first swipe:
+// from then on every app that opens or closes passes through this.
 function hookLaunch() {
   if (launchHooked) return;
   launchHooked = true;
   hook("SBFluidSwitcherViewController", "_iconViewForDisplayItem:isVisible:", (self, orig, item, isVisible) => {
-    if (!live || !live.launching || !pref("fromIcon") || !item || item.bundleIdentifier() !== live.second) return orig();
+    const s = live;
+    if (!s || !item || !(s.landing || /launching|moving|open/.test(s.phase)) || !pref("fromIcon")) return orig();
+    if (item.bundleIdentifier() !== s.second) {
+      if (s.phase === "open") end(s);          // on to another app
+      return orig();
+    }
     if (isVisible) YES.call("getBytes:length:", isVisible, 1);
-    return live.reveal;
+    return s.reveal;
+  });
+  hook("SBIconView", "setIconContentHidden:", (self, orig, hidden) => {
+    orig();
+    const s = live;
+    if (!s || !s.reveal || !(s.landing || /launching|moving|open/.test(s.phase)) || !self.call("isEqual:", s.reveal)) return;
+    if (s.landing) { if (!hidden) landed(s); } else iconHidden(s, hidden);
+  });
+  hook("SBFluidSwitcherIconOverlayView", "didMoveToWindow", (self, orig) => {
+    orig();
+    if (live && /launching|moving|open/.test(live.phase)) { live.copy = self; live.flying = null; }
   });
 }
 
