@@ -12,9 +12,8 @@ https://raw.githubusercontent.com/HLVM04/jinsb-source/main
 
 ### SwipeLaunch
 
-Notes opens Contacts to begin with. To choose your own, hold the Home Screen until the icons jiggle,
-tap an icon, then tap the app a swipe up on it should open. Tap the icon twice for none. Pairs can also
-be typed in jinsb's Tweaks tab, with the names under the icons: `Mail = App Store, Maps = Calendar`.
+Hold the Home Screen until the icons jiggle, then tap an icon to choose the app a swipe up on it opens.
+Icons that have one show it as a small badge. Notes opens Contacts to begin with.
 
 After an update, close jinsb, open it again and inject.
 

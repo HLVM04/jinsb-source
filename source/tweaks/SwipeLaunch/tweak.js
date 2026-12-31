@@ -1,5 +1,5 @@
 // SwipeLaunch for jinsb: swipe up on an icon to open a second app. In edit mode,
-// tap an icon and then the app it should open.
+// tap an icon to choose its app.
 //
 // A script cannot define classes or pass blocks, so this is not the compiled
 // tweak: the gesture's action is a hooked method of the icon view, and Core
@@ -20,59 +20,64 @@ const ACTION = "updateUserActivityState:";
 const PAN = "SBSystemApertureResizeGestureRecognizer";
 
 let on = true, pairs = {}, live = null, recognizers = [], launchHooked = false;
-let editing = false, editTimer = 0, taps = [], badges = {}, picking = null, banner = null, bannerTurn = 0;
+let editing = false, editTimer = 0, taps = [], badges = {};
 const haptic = cls("UIImpactFeedbackGenerator").alloc().call("initWithStyle:", 0);
 const YES = cls("NSData").alloc().call("initWithBase64EncodedString:options:", "AQ==", 0);  // one byte: 1
 
 const clamp = x => Math.min(1, Math.max(0, x));
 
-// ---- settings
+// ---- choices
 
-// What was picked in edit mode, kept where the jailbreak tweak keeps it: icon ->
-// app, "" for none. It goes before the pairs typed in the settings.
+// Kept where the jailbreak tweak keeps them: icon -> app, by bundle identifier.
 const store = cls("NSUserDefaults").alloc().call("initWithSuiteName:", "dk.hlvm.swipelaunch");
-let picked = store.call("dictionaryForKey:", "Assignments") || {};
-let typed = {};
 
-function combine() {
-  pairs = {};
-  for (const [a, b] of Object.entries({ ...typed, ...picked })) if (b) pairs[a] = b;
-}
-function pick(bundle, second) {
-  picked = { ...picked, [bundle]: second };
-  store.call("setObject:forKey:", picked, "Assignments");
-  combine();
+function choose(bundle, second) {
+  if (second) pairs[bundle] = second; else delete pairs[bundle];
+  store.call("setObject:forKey:", pairs, "Assignments");
   log(bundle, "opens", second || "nothing");
 }
 
-function parsePairs() {
-  const wanted = String(pref("pairs") || "").split(/[,;\n]/)
+function loadChoices() {
+  const stored = store.call("dictionaryForKey:", "Assignments") || {};
+  if (!store.call("boolForKey:", "ChosenOnHomeScreen")) {
+    // Before 0.6 they were typed in the settings, and Notes opened Contacts.
+    const typed = typedPairs(pref("pairs") || "com.apple.mobilenotes = com.apple.MobileAddressBook");
+    for (const a in typed) if (!(a in stored)) stored[a] = typed[a];
+    store.call("setBool:forKey:", true, "ChosenOnHomeScreen");
+    store.call("setObject:forKey:", stored, "Assignments");
+  }
+  pairs = {};
+  for (const a in stored) if (stored[a]) { pairs[a] = stored[a]; log(a, "opens", pairs[a]); }
+}
+
+function typedPairs(text) {
+  const wanted = String(text).split(/[,;\n]/)
     .map(p => p.split(/=|>|→/).map(s => s.trim())).filter(p => p.length === 2 && p[0] && p[1]);
-  const ids = {};
+  const ids = {}, out = {};
   if (wanted.some(p => p.some(s => !s.includes(".")))) {
-    const model = cls("SBIconController").sharedInstance().iconManager().iconModel();
-    for (const icon of model.visibleLeafIcons().allObjects()) {
-      if (!icon.isApplicationIcon()) continue;
-      const name = icon.displayName();
-      if (name) ids[name.trim().toLowerCase()] = icon.applicationBundleID();
-    }
+    for (const icon of homeIcons()) { const app = appOf(icon); if (app) ids[app.name.toLowerCase()] = app.id; }
   }
-  typed = {};
-  for (const [from, to] of wanted) {
-    const [a, b] = [from, to].map(s => ids[s.toLowerCase()] || (s.includes(".") ? s : null));
-    if (a && b) typed[a] = b;
-    else log("no app named", a ? to : from);
+  for (const pair of wanted) {
+    const [a, b] = pair.map(s => ids[s.toLowerCase()] || (s.includes(".") ? s : null));
+    if (a && b) out[a] = b;
   }
-  combine();
-  for (const a in pairs) log(a, "opens", pairs[a]);
+  return out;
 }
 
 // ---- icons
 
+function iconManager() { return cls("SBIconController").sharedInstance().iconManager(); }
+function homeIcons() { return iconManager().iconModel().visibleLeafIcons().allObjects(); }
+function appOf(icon) {
+  if (!icon.isApplicationIcon()) return null;
+  const id = icon.applicationBundleID(), name = icon.displayName();
+  return id && name ? { id, name: name.trim() } : null;
+}
+
 // Home Screen icon views are delegated to their icon manager.
 function modelFor(view) {
   try { const model = view.delegate().iconModel(); if (model) return model; } catch (e) {}
-  return cls("SBIconController").sharedInstance().iconManager().iconModel();
+  return iconManager().iconModel();
 }
 
 function bundleOf(view) {
@@ -162,15 +167,13 @@ function editingChanged() {
   const turn = ++editTimer;
   after(0.15, () => {
     if (turn !== editTimer || !on) return;
-    const state = !!cls("SBIconController").sharedInstance().iconManager().isEditing();
+    const state = !!iconManager().isEditing();
     if (state === editing) return;
     editing = state;
     for (const g of taps) g.call("setEnabled:", editing);
-    if (editing) { for (const view of views("SBIconView")) prepareForEditing(view); return; }
-    stopPicking();
-    hideBanner();
-    for (const b in badges) badges[b].removeFromSuperview();
-    badges = {};
+    if (!editing) { removeBadges(); return; }
+    for (const view of views("SBIconView")) prepareForEditing(view);
+    loadApps();
   });
 }
 
@@ -189,14 +192,22 @@ function prepareForEditing(view) {
   badge(view, bundle);
 }
 
+function removeBadges() {
+  for (const b in badges) badges[b].removeFromSuperview();
+  badges = {};
+}
+
+function iconImage(bundle) {
+  return cls("UIImage").call("_applicationIconImageForBundleIdentifier:format:scale:", bundle, 2, device.scale);
+}
+
 // The second app's icon, small, on the corner of the icon.
 function badge(view, bundle) {
   if (badges[bundle]) { badges[bundle].removeFromSuperview(); delete badges[bundle]; }
   const second = pairs[bundle], image = view.iconImageView();
   if (!second || !image || !image.superview()) return;
-  const icon = cls("UIImage").call("_applicationIconImageForBundleIdentifier:format:scale:", second, 2, device.scale);
   const [x, y, w, h] = image.frame(), size = Math.round(w * 0.42);
-  const b = cls("UIImageView").alloc().call("initWithImage:", icon);
+  const b = cls("UIImageView").alloc().call("initWithImage:", iconImage(second));
   b.call("setFrame:", [x + w - size * 0.75, y + h - size * 0.75, size, size]);
   b.call("setClipsToBounds:", true);
   b.layer().call("setCornerRadius:", size * 0.24);
@@ -207,52 +218,137 @@ function badge(view, bundle) {
   badges[bundle] = b;
 }
 
-function say(view, text, seconds) {
-  const window = view.window();
-  if (!window) return;
-  hideBanner();
-  const label = cls("UILabel").alloc().init();
-  label.call("setText:", text);
-  label.call("setTextAlignment:", 1);
-  label.call("setNumberOfLines:", 2);
-  label.call("setFont:", cls("UIFont").call("systemFontOfSize:weight:", 15, 0.3));
-  label.call("setTextColor:", cls("UIColor").whiteColor());
-  label.call("setBackgroundColor:", cls("UIColor").call("colorWithWhite:alpha:", 0, 0.75));
-  label.call("setClipsToBounds:", true);
-  label.layer().call("setCornerRadius:", 22);
-  label.call("setUserInteractionEnabled:", false);
-  const width = window.bounds()[2], [w, h] = label.call("sizeThatFits:", [width - 80, 60]);
-  // Lower half: the icons being chosen are mostly above, the dock below.
-  label.call("setFrame:", [(width - w - 36) / 2, window.bounds()[3] * 0.72, w + 36, Math.max(44, h + 18)]);
-  window.call("addSubview:", label);
-  spring(label.layer(), "opacity", 0, 1, EXIT);
-  banner = label;
-  const turn = ++bannerTurn;
-  if (seconds) after(seconds, () => { if (turn === bannerTurn) hideBanner(); });
+// ---- choosing an app
+
+// A script cannot define a class for the list, so it borrows one: a list UIKit has
+// for debugging and does not use. Its methods are hooked below.
+const LIST = "UIDebuggingIvarViewController";
+let picker = null, apps = [], shown = [], images = {}, loading = false;
+
+const plain = s => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+
+// All apps by name. A few at a time, so that SpringBoard gets its turn in between.
+function loadApps() {
+  if (loading) return;
+  loading = true;
+  const icons = homeIcons(), found = {};
+  const next = i => {
+    for (const icon of icons.slice(i, i + 10)) { const app = appOf(icon); if (app) found[app.id] = app; }
+    if (i + 10 < icons.length) { after(0, () => next(i + 10)); return; }
+    loading = false;
+    apps = Object.values(found).sort((a, b) => plain(a.name) < plain(b.name) ? -1 : 1);
+    if (picker && picker.open) filterApps();
+  };
+  next(0);
 }
-function hideBanner() { bannerTurn++; if (banner) { banner.removeFromSuperview(); banner = null; } }
 
-function lift(p, up) { move(p.layer, SCALE, up ? 1 : 1.18, up ? 1.18 : 1, ARM); }
-function stopPicking() { if (picking) { lift(picking, false); picking = null; } }
+function filterApps() {
+  const query = plain(picker.search.text() || "").trim();
+  // Above the list: the app it opens now, and none.
+  const current = apps.find(a => a.id === picker.current);
+  picker.top = current && !query ? [current, null] : [null];
+  shown = apps.filter(a => a.id !== picker.bundle && !picker.top.includes(a) && (!query || plain(a.name).includes(query)));
+  picker.table.reloadData();
+}
 
-// First tap: the icon. Second tap: the app it opens, or itself again for none.
-function tapped(view) {
-  const bundle = bundleOf(view), name = view.icon().displayName();
-  if (!picking) {
-    picking = { view, bundle, name, layer: (view.imageContainerView() || view.iconImageView()).layer() };
-    lift(picking, true);
-    haptic.impactOccurred();
-    say(view, "Tap the app a swipe up on " + name + " opens" + (pairs[bundle] ? ", or " + name + " for none" : ""));
-    return;
+// Made once and used again.
+function makePicker() {
+  const list = cls(LIST).alloc().call("initWithStyle:", 2);
+  const nav = cls("UINavigationController").alloc().call("initWithRootViewController:", list);
+  const table = list.tableView(), item = list.navigationItem();
+  table.call("registerClass:forCellReuseIdentifier:", cls("UITableViewCell"), "App");
+  const cancel = cls("UIBarButtonItem").alloc().call("initWithBarButtonSystemItem:target:action:", 1, list, ACTION);
+  item.call("setLeftBarButtonItem:", cancel);
+  const controller = cls("UISearchController").alloc().call("initWithSearchResultsController:", null);
+  controller.call("setObscuresBackgroundDuringPresentation:", false);
+  const search = controller.searchBar().searchTextField();
+  search.call("setPlaceholder:", "Search Apps");
+  search.call("addTarget:action:forControlEvents:", list, ACTION, 1 << 17);   // editing changed
+  item.call("setSearchController:", controller);
+  item.call("setHidesSearchBarWhenScrolling:", false);
+  list.call("setDefinesPresentationContext:", true);
+  // Without jinsb nobody answers for the list: SpringBoard empties and closes it.
+  whenGone(table, "setDataSource:", 0);
+  whenGone(table, "setDelegate:", 0);
+  whenGone(nav, "dismissViewControllerAnimated:completion:", 1);
+  return { list, nav, table, item, controller, search, open: false };
+}
+
+function showPicker(view) {
+  const manager = iconManager();
+  if (!picker) picker = makePicker();
+  if (picker.open && picker.nav.presentingViewController()) return;
+  let presenter = manager.viewControllerForPresentingViewControllers() || view.window().rootViewController();
+  for (let p; (p = presenter.presentedViewController()); ) presenter = p;
+  Object.assign(picker, { view, bundle: bundleOf(view), open: true });
+  picker.current = pairs[picker.bundle];
+  picker.item.call("setTitle:", "Swipe Up on " + view.icon().displayName());
+  picker.search.call("setText:", "");
+  picker.table.call("setDataSource:", picker.list);
+  picker.table.call("setDelegate:", picker.list);
+  filterApps();
+  picker.table.call("setContentOffset:", [0, -picker.table.adjustedContentInset()[0]]);
+  if (!apps.length) loadApps();
+  picker.nav.call("setModalPresentationStyle:", 1);
+  const sheet = picker.nav.sheetPresentationController(), detent = cls("UISheetPresentationControllerDetent");
+  sheet.call("setDetents:", [detent.mediumDetent(), detent.largeDetent()]);
+  sheet.call("setPrefersGrabberVisible:", true);
+  presenter.call("presentViewController:animated:completion:", picker.nav, true, null);
+}
+
+function closePicker() {
+  const presenter = picker.nav.presentingViewController();
+  if (presenter) presenter.call("dismissViewControllerAnimated:completion:", true, null);
+}
+
+// However it was closed. SpringBoard leaves edit mode with the sheet: go back to it.
+function pickerClosed() {
+  picker.open = false;
+  if (picker.controller.isActive()) picker.controller.call("setActive:", false);
+  const manager = iconManager();
+  if (on && !manager.isEditing()) manager.call("setEditing:", true);
+  attach(picker.view);
+  if (editing) badge(picker.view, picker.bundle);
+}
+
+function fillCell(cell, app) {
+  const content = cls("UIListContentConfiguration").cellConfiguration(), props = content.imageProperties();
+  content.call("setText:", app ? app.name : "Nothing");
+  if (app) content.call("setImage:", images[app.id] || (images[app.id] = iconImage(app.id)));
+  else {
+    content.call("setImage:", cls("UIImage").call("systemImageNamed:", "nosign"));
+    props.call("setTintColor:", cls("UIColor").secondaryLabelColor());
   }
-  const p = picking, second = p.bundle === bundle ? "" : bundle;
-  stopPicking();
-  haptic.impactOccurred();
-  pick(p.bundle, second);
-  attach(p.view);
-  badge(p.view, p.bundle);
-  say(view, second ? "Swipe up on " + p.name + " opens " + name : "Swipe up on " + p.name + " does nothing", 2.5);
+  props.call("setMaximumSize:", [32, 32]);
+  props.call("setReservedLayoutSize:", [32, 32]);
+  cell.call("setContentConfiguration:", content);
+  cell.call("setAccessoryType:", pairs[picker.bundle] === (app ? app.id : undefined) ? 3 : 0);
 }
+
+const rowsOf = section => section === 0 ? picker.top : shown;
+const ours = () => !!picker && picker.open;     // the class has no other use
+hook(LIST, "numberOfSectionsInTableView:", (self, orig) => ours() ? 2 : orig());
+hook(LIST, "tableView:numberOfRowsInSection:", (self, orig, table, section) => ours() ? (rowsOf(section).length) : orig());
+hook(LIST, "tableView:titleForHeaderInSection:", (self, orig) => ours() ? null : orig());
+hook(LIST, "tableView:cellForRowAtIndexPath:", (self, orig, table, path) => {
+  if (!ours()) return orig();
+  const cell = table.call("dequeueReusableCellWithIdentifier:forIndexPath:", "App", path);
+  try { fillCell(cell, rowsOf(path.section())[path.row()]); } catch (e) { log("cell:", String(e)); }
+  return cell;
+});
+hook(LIST, "tableView:didSelectRowAtIndexPath:", (self, orig, table, path) => {
+  if (!ours()) { orig(); return; }
+  const app = rowsOf(path.section())[path.row()];
+  choose(picker.bundle, app ? app.id : null);
+  haptic.impactOccurred();
+  table.reloadData();
+  after(0, closePicker);
+});
+hook(LIST, ACTION, (self, orig, sender) => {
+  if (!ours() || !sender) { orig(); return; }
+  if (sender.call("isKindOfClass:", cls("UITextField"))) filterApps(); else after(0, closePicker);
+});
+hook(LIST, "viewDidDisappear:", (self, orig) => { orig(); if (ours()) after(0.05, pickerClosed); });
 
 // ---- one swipe
 
@@ -400,7 +496,7 @@ hook(PAN, "canBePreventedByGestureRecognizer:", (self, orig) => self.name() === 
 hook("SBIconView", ACTION, (self, orig, g) => {
   let name = null;
   try { name = g && g.name(); } catch (e) {}   // a real user activity has no name
-  if (name === TAP) { if (g.state() === 3) after(0, () => tapped(self)); return; }
+  if (name === TAP) { if (g.state() === 3) after(0, () => { if (on) showPicker(self); }); return; }
   if (name !== NAME) { orig(); return; }
   const state = g.state();
   try {
@@ -437,21 +533,18 @@ function hookLaunch() {
   });
 }
 
-function start() { parsePairs(); attachAll(); }
-start();
+loadChoices();
+attachAll();
 every(2, revive);
-onPrefs(start);
 onSwitch(state => {
   on = state;
   if (!on) {
     if (live) end(live);
-    stopPicking();
-    hideBanner();
-    for (const b in badges) badges[b].removeFromSuperview();
-    badges = {};
+    if (picker && picker.open) closePicker();
+    removeBadges();
     editing = false;
     for (const g of taps) g.call("setEnabled:", false);
   }
   for (const g of recognizers) g.call("setEnabled:", on);
-  if (on) attachAll();
+  if (on) { attachAll(); editingChanged(); }
 });
