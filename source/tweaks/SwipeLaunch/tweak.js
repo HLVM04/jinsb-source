@@ -9,8 +9,11 @@
 const REVEAL = 32;                // points of finger travel to the second app
 const LIFT = 0.8, OVERPULL = 30;  // icon lift per point, and the most beyond REVEAL
 const START_SCALE = 0.8, TRACKED_SCALE = 0.93;
-const SETTLE = [0.42, 0.78], ARM = [0.3, 0.72], EXIT = [0.3, 1];  // response, damping ratio
+const EXIT_LIFT = 24, EXIT_SCALE = 0.88;
+const REVEAL_BLUR = 3, DISSOLVE_BLUR = 8, LABEL_BLUR = 3;
+const SETTLE = [0.42, 0.78], ARM = [0.3, 0.72], EXIT = [0.3, 1], BADGE = [0.4, 0.8];  // response, damping ratio
 const TY = "sublayerTransform.translation.y", SCALE = "sublayerTransform.scale";
+const BLUR = "filters.gaussianBlur.inputRadius", OPACITY = "opacity";
 const PREFIX = "SwipeLaunch-", NAME = PREFIX + Date.now(), TAP = NAME + "-tap";  // recognizers of this run
 // The recognizers' action. UIView's own is an empty method, so a recognizer
 // that outlives jinsb does nothing.
@@ -20,7 +23,7 @@ const ACTION = "updateUserActivityState:";
 const PAN = "SBSystemApertureResizeGestureRecognizer";
 
 let on = true, pairs = {}, live = null, recognizers = [], launchHooked = false;
-let editing = false, editTimer = 0, taps = [], badges = {};
+let editing = false, checking = false, taps = [], badges = {}, attached = [];
 const haptic = cls("UIImpactFeedbackGenerator").alloc().call("initWithStyle:", 0);
 const YES = cls("NSData").alloc().call("initWithBase64EncodedString:options:", "AQ==", 0);  // one byte: 1
 
@@ -111,6 +114,7 @@ function attach(view) {
   whenGone(pan, "setEnabled:", 0);       // see revive()
   view.call("addGestureRecognizer:", pan);
   recognizers.push(pan);
+  attached.push(view);
   // Paging waits the brief moment it takes the swipe to turn out horizontal.
   const scrollView = cls("UIScrollView");
   for (let v = view.superview(); v; v = v.superview()) {
@@ -130,50 +134,81 @@ function revive() {
   if (!on || live) return;
   let count = 0;
   for (const g of editing ? recognizers.concat(taps) : recognizers) if (!g.isEnabled()) { g.call("setEnabled:", true); count++; }
-  if (count) log("swiping is back on");
+  if (!count) return;
+  log("swiping is back on");
+  // SpringBoard also took the badges and their cutouts off.
+  if (editing) for (const b in badges) { const x = badges[b]; x.view.call("setHidden:", false); if (x.shown) x.imageLayer.call("setMask:", x.cutout); }
 }
 
 // ---- animation
 
 // Springs `key` from one value to another. The caller sets the layer's own value.
-function spring(layer, key, from, to, [response, damping]) {
-  const a = cls("CASpringAnimation").call("animationWithKeyPath:", key);
-  a.call("setStiffness:", (2 * Math.PI / response) ** 2);
-  a.call("setDamping:", 4 * Math.PI * damping / response);
-  a.call("setFromValue:", from);
-  a.call("setToValue:", to);
-  a.call("setDuration:", a.settlingDuration());
-  layer.call("addAnimation:forKey:", a, "SwipeLaunch." + key);
+// Layers copy an animation they are given, so one of a kind is used again and again.
+const springs = {};
+function spring(layer, key, from, to, parameters, velocity = 0) {
+  const [response, damping] = parameters, kind = key + parameters;
+  let s = springs[kind];
+  if (!s) {
+    const a = cls("CASpringAnimation").call("animationWithKeyPath:", key);
+    a.call("setStiffness:", (2 * Math.PI / response) ** 2);
+    a.call("setDamping:", 4 * Math.PI * damping / response);
+    a.call("setDuration:", a.settlingDuration());
+    s = springs[kind] = { a, velocity: 0 };
+  }
+  s.a.call("setFromValue:", from);
+  s.a.call("setToValue:", to);
+  if (velocity !== s.velocity) s.a.call("setInitialVelocity:", s.velocity = velocity);
+  layer.call("addAnimation:forKey:", s.a, "SwipeLaunch." + key);
 }
-function move(layer, key, from, to, parameters) {
-  spring(layer, key, from, to, parameters);
-  layer.call("setValue:forKeyPath:", to, key);
+function set(layer, key, value) { layer.call("setValue:forKeyPath:", value, key); }
+function move(layer, key, from, to, parameters, velocity) {
+  spring(layer, key, from, to, parameters, velocity);
+  set(layer, key, to);
 }
-function fade(view, layer, from, to) {
-  spring(layer, "opacity", from, to, ARM);
-  view.call("setAlpha:", to);
+// What is on screen right now, in the middle of a spring.
+function current(layer, key) {
+  const now = layer.presentationLayer() || layer;
+  return Number(now.call("valueForKeyPath:", key)) || 0;
 }
-function fadeLabel(view, from, to) {
-  const label = view.labelView();
-  if (label) spring(label.layer(), "opacity", from, to, ARM);
-  view.call("setIconLabelAlpha:", to);
+function still(layer, ...keys) { for (const key of keys) layer.call("removeAnimationForKey:", "SwipeLaunch." + key); }
+
+// A view with what the springs need of it. Without a blur of its own it gets one.
+function part(view) {
+  if (!view) return null;
+  const layer = view.layer(), filters = layer.filters(), blurs = !(filters && filters.length);
+  if (blurs) {
+    layer.call("setFilters:", [cls("CAFilter").call("filterWithType:", "gaussianBlur")]);
+    set(layer, BLUR, 0);
+  }
+  return { view, layer, blurs };
 }
+function blur(p, from, to) { if (p.blurs) move(p.layer, BLUR, from, to, ARM); }
 
 // ---- edit mode
 
-// One sweep for all icons, once SpringBoard is done telling each of them. A single
-// icon can also be told on its own, as while it is dragged: the manager knows.
-function editingChanged() {
-  const turn = ++editTimer;
-  after(0.15, () => {
-    if (turn !== editTimer || !on) return;
+// SpringBoard tells every icon. A single one can also be told on its own, as while
+// it is dragged, so the manager has the last word, once it is done.
+function checkEditing() {
+  if (checking) return;
+  checking = true;
+  after(0, () => {
+    checking = false;
+    if (!on || picker && picker.open) return;      // the list comes back to edit mode
     const state = !!iconManager().isEditing();
     if (state === editing) return;
     editing = state;
-    for (const g of taps) g.call("setEnabled:", editing);
-    if (!editing) { removeBadges(); return; }
-    for (const view of views("SBIconView")) prepareForEditing(view);
-    loadApps();
+    if (!editing) {
+      for (const b in badges) hideBadge(badges[b]);
+      for (const g of taps) g.call("setEnabled:", false);
+      return;
+    }
+    // Badges first, along with the delete buttons.
+    for (const view of attached) if (view.window()) updateBadge(view, bundleOf(view));
+    for (const g of taps) g.call("setEnabled:", true);
+    after(0, () => {
+      if (editing) for (const view of views("SBIconView")) prepareForEditing(view);
+      loadApps();
+    });
   });
 }
 
@@ -189,33 +224,100 @@ function prepareForEditing(view) {
     view.call("addGestureRecognizer:", tap);
     taps.push(tap);
   }
-  badge(view, bundle);
+  updateBadge(view, bundle);
 }
 
-function removeBadges() {
-  for (const b in badges) badges[b].removeFromSuperview();
-  badges = {};
-}
+// ---- badges
 
+// An app's icon as the Home Screen shows it: light, dark, tinted or clear, whatever
+// iOS itself is set to, and with today's date on Calendar.
+let look = null;
+function lookOf(view) { look = { cache: view.iconImageCache(), appearance: view.effectiveIconImageAppearance(), model: modelFor(view) }; }
 function iconImage(bundle) {
-  return cls("UIImage").call("_applicationIconImageForBundleIdentifier:format:scale:", bundle, 2, device.scale);
+  const icon = look && look.model.call("applicationIconForBundleIdentifier:", bundle);
+  const image = icon && look.cache.call("realImageForIcon:imageAppearance:options:", icon, look.appearance, 0);
+  return image || cls("UIImage").call("_applicationIconImageForBundleIdentifier:format:scale:", bundle, 2, device.scale);
 }
 
-// The second app's icon, small, on the corner of the icon.
-function badge(view, bundle) {
-  if (badges[bundle]) { badges[bundle].removeFromSuperview(); delete badges[bundle]; }
-  const second = pairs[bundle], image = view.iconImageView();
-  if (!second || !image || !image.superview()) return;
-  const [x, y, w, h] = image.frame(), size = Math.round(w * 0.42);
-  const b = cls("UIImageView").alloc().call("initWithImage:", iconImage(second));
-  b.call("setFrame:", [x + w - size * 0.75, y + h - size * 0.75, size, size]);
-  b.call("setClipsToBounds:", true);
-  b.layer().call("setCornerRadius:", size * 0.24);
-  b.layer().call("setBorderWidth:", 1.5);
-  b.layer().call("setBorderColor:", cls("UIColor").whiteColor().CGColor());
-  image.superview().call("addSubview:", b);
-  spring(b.layer(), "transform.scale", 0.01, 1, ARM);
-  badges[bundle] = b;
+// Everything around the icon but a hole for the badge, scaled about its center. As
+// objects, for an animation: a layer hands its path out as one.
+function cutoutPath(w, h, [x, y, size], radius, scale) {
+  const hole = cls("UIBezierPath").call("bezierPathWithRoundedRect:cornerRadius:", [x, y, size, size], radius);
+  const cx = x + size / 2, cy = y + size / 2;
+  hole.call("applyTransform:", [scale, 0, 0, scale, cx * (1 - scale), cy * (1 - scale)]);
+  const path = cls("UIBezierPath").call("bezierPathWithRect:", [-w, -h, 3 * w, 3 * h]);
+  path.call("appendPath:", hole);
+  const layer = cls("CAShapeLayer").layer();
+  layer.call("setPath:", path.CGPath());
+  return { path, layer, object: layer.call("valueForKey:", "path") };
+}
+
+// The second app's icon, small, on the corner of the icon, which has a gap cut out
+// around it. Both are part of the icon's image, so they move with it.
+function makeBadge(bundle, image) {
+  const [, , w, h] = image.bounds(), size = Math.round(w * 0.4), gap = size * 0.08;
+  const offset = (w - size) / 2 + size * 0.3, radius = size * 0.225;
+  const center = image.center(), left = w / 2 + offset - size / 2, top = h / 2 + offset - size / 2;
+  const view = cls("UIImageView").alloc().call("initWithFrame:", [0, 0, size, size]);
+  view.call("setCenter:", [center[0] + offset, center[1] + offset]);
+  view.call("setContentMode:", 2);
+  view.call("setClipsToBounds:", true);
+  const layer = view.layer(), imageLayer = image.layer();
+  layer.call("setCornerRadius:", radius);
+  layer.call("setCornerCurve:", "continuous");
+  const cutout = cls("CAShapeLayer").layer(), hole = [left - gap, top - gap, size + 2 * gap];
+  cutout.call("setFrame:", [0, 0, w, h]);
+  cutout.call("setFillRule:", "even-odd");
+  const open = cutoutPath(w, h, hole, radius + gap, 1), closed = cutoutPath(w, h, hole, radius + gap, 0.01);
+  whenGone(view, "setHidden:", 1);
+  whenGone(imageLayer, "setMask:", 0);
+  return { bundle, image, imageLayer, view, layer, cutout, open, closed, shown: false, turn: 0 };
+}
+
+function updateBadge(view, bundle) {
+  if (!bundle) return;
+  const second = pairs[bundle];
+  let badge = badges[bundle];
+  if (!second) { if (badge) hideBadge(badge); return; }
+  const image = view.iconImageView();
+  if (!image || !image.superview()) return;
+  if (badge && !badge.image.call("isEqual:", image)) { dropBadge(badge); badge = null; }     // another view shows the icon now
+  if (!badge) badge = badges[bundle] = makeBadge(bundle, image);
+  lookOf(view);
+  badge.view.call("setImage:", iconImage(second));
+  if (badge.shown) return;
+  image.superview().call("insertSubview:aboveSubview:", badge.view, image);
+  if (!badge.imageLayer.mask()) badge.imageLayer.call("setMask:", badge.cutout);
+  animateBadge(badge, true);
+}
+
+// It grows and shrinks together with the hole. From what is on screen, so that
+// it can turn around halfway.
+function animateBadge(badge, shown) {
+  const now = badge.turn && badge.layer.presentationLayer(), hole = badge.turn && badge.cutout.presentationLayer();
+  const scale = shown ? 1 : 0.01, path = shown ? badge.open : badge.closed;
+  spring(badge.layer, "transform.scale", now ? now.call("valueForKeyPath:", "transform.scale") : 0.01, scale, BADGE);
+  spring(badge.layer, OPACITY, now ? now.opacity() : 0, shown ? 1 : 0, BADGE);
+  spring(badge.cutout, "path", hole ? hole.call("valueForKey:", "path") : badge.closed.object, path.object, BADGE);
+  badge.layer.call("setValue:forKeyPath:", scale, "transform.scale");
+  badge.view.call("setAlpha:", shown ? 1 : 0);
+  badge.cutout.call("setPath:", path.path.CGPath());
+  badge.shown = shown;
+  badge.turn++;
+}
+
+function hideBadge(badge) {
+  if (!badge.shown) return;
+  animateBadge(badge, false);
+  const turn = badge.turn;
+  after(0.6, () => { if (turn === badge.turn) dropBadge(badge, true); });
+}
+function dropBadge(badge, keep) {
+  badge.view.removeFromSuperview();
+  badge.imageLayer.call("setMask:", null);
+  badge.shown = false;
+  badge.turn = 0;
+  if (!keep) delete badges[badge.bundle];
 }
 
 // ---- choosing an app
@@ -223,7 +325,7 @@ function badge(view, bundle) {
 // A script cannot define a class for the list, so it borrows one: a list UIKit has
 // for debugging and does not use. Its methods are hooked below.
 const LIST = "UIDebuggingIvarViewController";
-let picker = null, apps = [], shown = [], images = {}, loading = false;
+let picker = null, apps = [], shown = [], loading = false;
 
 const plain = s => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 
@@ -282,6 +384,8 @@ function showPicker(view) {
   for (let p; (p = presenter.presentedViewController()); ) presenter = p;
   Object.assign(picker, { view, bundle: bundleOf(view), open: true });
   picker.current = pairs[picker.bundle];
+  picker.images = {};            // the icon style may have changed
+  lookOf(view);
   picker.item.call("setTitle:", "Swipe Up on " + view.icon().displayName());
   picker.search.call("setText:", "");
   picker.table.call("setDataSource:", picker.list);
@@ -308,13 +412,14 @@ function pickerClosed() {
   const manager = iconManager();
   if (on && !manager.isEditing()) manager.call("setEditing:", true);
   attach(picker.view);
-  if (editing) badge(picker.view, picker.bundle);
+  if (editing) updateBadge(picker.view, picker.bundle);
+  checkEditing();
 }
 
 function fillCell(cell, app) {
   const content = cls("UIListContentConfiguration").cellConfiguration(), props = content.imageProperties();
   content.call("setText:", app ? app.name : "Nothing");
-  if (app) content.call("setImage:", images[app.id] || (images[app.id] = iconImage(app.id)));
+  if (app) content.call("setImage:", picker.images[app.id] || (picker.images[app.id] = iconImage(app.id)));
   else {
     content.call("setImage:", cls("UIImage").call("systemImageNamed:", "nosign"));
     props.call("setTintColor:", cls("UIColor").secondaryLabelColor());
@@ -352,17 +457,32 @@ hook(LIST, "viewDidDisappear:", (self, orig) => { orig(); if (ours()) after(0.05
 
 // ---- one swipe
 
+// How far the icon lifts for the finger's distance: with it up to REVEAL, then
+// resisting more and more. And the other way around.
+function liftFor(distance) {
+  const over = Math.max(0, distance - REVEAL);
+  return Math.min(distance, REVEAL) * LIFT + (1 - 1 / (over * LIFT / OVERPULL + 1)) * OVERPULL;
+}
+function distanceFor(lift) {
+  if (lift <= REVEAL * LIFT) return Math.max(0, lift / LIFT);
+  const over = Math.min(lift - REVEAL * LIFT, OVERPULL * 0.99);
+  return REVEAL + (1 / (1 - over / OVERPULL) - 1) * OVERPULL / LIFT;
+}
+
 function begin(view) {
+  const bundle = bundleOf(view), second = pairs[bundle];
+  if (live && live.settling && live.bundle === bundle && live.second === second) { grab(live); return; }
   if (live) end(live);
-  const second = pairs[bundleOf(view)];
-  const image = view.imageContainerView() || view.iconImageView();
+  const icon = modelFor(view).call("applicationIconForBundleIdentifier:", second);
+  const image = part(view.imageContainerView() || view.iconImageView());
   const s = {
-    view, second, image, layer: image.layer(), alpha: image.alpha(), label: view.iconLabelAlpha(),
-    z: view.layer().zPosition(), lift: 0, scale: START_SCALE, revealAlpha: 0, armed: false, launching: false, reveal: null,
+    view, bundle, second, image, label: part(view.labelView()), alpha: image.view.alpha(), labelAlpha: view.iconLabelAlpha(),
+    z: view.layer().zPosition(), start: 0, lift: 0, scale: START_SCALE, revealAlpha: 0, revealBlur: REVEAL_BLUR,
+    armed: false, launching: false, settling: false, turn: 0, reveal: null,
   };
   live = s;
   view.layer().call("setZPosition:", Math.max(s.z, 1));   // over the icons above it
-  const icon = modelFor(view).call("applicationIconForBundleIdentifier:", second);
+  haptic.prepare();
   if (!icon) { log(second, "is not on the Home Screen"); return; }
 
   // The second app's icon, laid out exactly like the one it sits under.
@@ -370,6 +490,8 @@ function begin(view) {
   r.call("setUserInteractionEnabled:", false);
   r.call("setLocation:", view.location());
   r.call("setIconImageCache:", view.iconImageCache());
+  // Before it has an icon: it would otherwise start out in the style of iOS itself.
+  r.call("setOverrideIconImageAppearance:", view.effectiveIconImageAppearance());
   r.call("setLegibilitySettings:", view.legibilitySettings());
   r.call("setLabelHidden:", view.isLabelHidden());
   r.call("setAllowsLabelArea:", view.allowsLabelArea());
@@ -377,13 +499,13 @@ function begin(view) {
   r.call("setIcon:", icon);
   r.call("setFrame:", view.bounds());
   s.reveal = r;
-  s.revealImage = r.imageContainerView() || r.iconImageView();
-  s.revealLayer = s.revealImage.layer();
-  s.revealImage.call("setAlpha:", 0);
+  s.under = part(r.imageContainerView() || r.iconImageView());
+  s.under.view.call("setAlpha:", 0);
+  set(s.under.layer, SCALE, START_SCALE);
+  if (s.under.blurs) set(s.under.layer, BLUR, REVEAL_BLUR);
   r.call("setIconLabelAlpha:", 0);
-  s.revealLayer.call("setValue:forKeyPath:", START_SCALE, SCALE);
+  s.underLabel = part(r.labelView());
   view.call("insertSubview:atIndex:", r, 0);
-  haptic.prepare();
 }
 
 // Ends the press the swipe grew out of, so that it neither opens the icon's menu
@@ -396,46 +518,79 @@ function cancelPress(view) {
   }
 }
 
+// Picks up an icon that is still settling back, where it is.
+function grab(s) {
+  s.settling = false;
+  s.turn++;
+  s.start = distanceFor(-current(s.image.layer, TY));
+  still(s.image.layer, TY);
+  if (s.reveal) still(s.under.layer, SCALE, OPACITY, BLUR);
+  s.scale = s.revealAlpha = s.revealBlur = -1;       // set all of them again
+  track(s, s.start);
+}
+
 function track(s, distance) {
-  const over = Math.max(0, distance - REVEAL), progress = clamp(distance / REVEAL);
-  s.lift = Math.min(distance, REVEAL) * LIFT + (1 - 1 / (over * LIFT / OVERPULL + 1)) * OVERPULL;
-  s.layer.call("setValue:forKeyPath:", -s.lift, TY);
+  const progress = clamp(distance / REVEAL);
+  s.lift = liftFor(distance);
+  set(s.image.layer, TY, -s.lift);
   if (!s.reveal) return;
   const armed = distance >= REVEAL;
   if (armed !== s.armed) { arm(s, armed); if (armed) haptic.impactOccurred(); }
   const scale = armed ? 1 : START_SCALE + (TRACKED_SCALE - START_SCALE) * progress;
-  if (scale !== s.scale) s.revealLayer.call("setValue:forKeyPath:", s.scale = scale, SCALE);
+  if (scale !== s.scale) set(s.under.layer, SCALE, s.scale = scale);
   const alpha = clamp(progress * 3);
-  if (alpha !== s.revealAlpha) s.revealImage.call("setAlpha:", s.revealAlpha = alpha);
+  if (alpha !== s.revealAlpha) s.under.view.call("setAlpha:", s.revealAlpha = alpha);
+  const radius = Math.round(REVEAL_BLUR * (1 - progress) * 2) / 2;
+  if (radius !== s.revealBlur && s.under.blurs) set(s.under.layer, BLUR, s.revealBlur = radius);
 }
 
-// Past the threshold the second icon springs into place and takes over the label.
+// Past the threshold the second icon springs into place, the lifted one dissolves
+// and the label turns into the second app's name.
 function arm(s, armed) {
+  const quick = s.armedAt && Date.now() - s.armedAt < 500;    // the last change is still under way
+  const from = (p, key, value) => quick ? current(p.layer, key) : value;
   s.armed = armed;
-  spring(s.revealLayer, SCALE, armed ? s.scale : 1, armed ? 1 : TRACKED_SCALE, ARM);
-  fade(s.image, s.layer, armed ? s.alpha : 0, armed ? 0 : s.alpha);
-  fadeLabel(s.view, armed ? s.label : 0, armed ? 0 : s.label);
-  fadeLabel(s.reveal, armed ? 0 : 1, armed ? 1 : 0);
+  s.armedAt = Date.now();
+  const on = armed ? 1 : 0, off = 1 - on;
+  spring(s.under.layer, SCALE, from(s.under, SCALE, armed ? Math.max(s.scale, START_SCALE) : 1), armed ? 1 : TRACKED_SCALE, ARM);
+  spring(s.image.layer, OPACITY, from(s.image, OPACITY, s.alpha * on), s.alpha * off, ARM);
+  s.image.view.call("setAlpha:", s.alpha * off);
+  blur(s.image, from(s.image, BLUR, DISSOLVE_BLUR * off), DISSOLVE_BLUR * on);
+  for (const [view, label, hidden, shown] of [[s.view, s.label, on, s.labelAlpha], [s.reveal, s.underLabel, off, 1]]) {
+    if (label) {
+      spring(label.layer, OPACITY, from(label, OPACITY, shown * hidden), shown * (1 - hidden), ARM);
+      blur(label, from(label, BLUR, LABEL_BLUR * (1 - hidden)), LABEL_BLUR * hidden);
+    }
+    view.call("setIconLabelAlpha:", shown * (1 - hidden));
+  }
 }
 
-function settle(s) {
+// Back to where it was, with the finger's speed (points a second, upward).
+function settle(s, velocity) {
+  const speed = s.lift > 1 ? Math.max(-30, Math.min(30, -velocity * LIFT / s.lift)) : 0;
+  s.settling = true;
   if (s.armed) arm(s, false);
-  move(s.layer, TY, -s.lift, 0, SETTLE);
+  move(s.image.layer, TY, -s.lift, 0, SETTLE, speed);
   if (s.reveal) {
-    move(s.revealLayer, SCALE, s.scale, START_SCALE, SETTLE);
-    fade(s.revealImage, s.revealLayer, s.revealAlpha, 0);
+    move(s.under.layer, SCALE, s.scale, START_SCALE, SETTLE);
+    spring(s.under.layer, OPACITY, s.revealAlpha, 0, SETTLE);
+    s.under.view.call("setAlpha:", 0);
+    if (s.under.blurs) move(s.under.layer, BLUR, s.revealBlur, REVEAL_BLUR, SETTLE);
   }
-  after(0.6, () => end(s));
+  const turn = ++s.turn;
+  after(0.7, () => { if (turn === s.turn) end(s); });
 }
 
 function launch(s) {
-  if (!s.armed) {
-    arm(s, true);
-    s.revealLayer.call("setValue:forKeyPath:", 1, SCALE);
-    s.revealImage.call("setAlpha:", 1);
-  }
+  if (!s.armed) arm(s, true);
   s.launching = true;
-  move(s.layer, TY, -s.lift, -s.lift - 24, EXIT);
+  // The open animation starts from the revealed icon: it has to be in place.
+  still(s.under.layer, SCALE, OPACITY, BLUR);
+  set(s.under.layer, SCALE, 1);
+  s.under.view.call("setAlpha:", 1);
+  if (s.under.blurs) set(s.under.layer, BLUR, 0);
+  move(s.image.layer, TY, -s.lift, -s.lift - EXIT_LIFT, EXIT);
+  move(s.image.layer, SCALE, 1, EXIT_SCALE, EXIT);
   log("opening", s.second);
   // SpringBoard is waiting for the gesture's action; let it finish first.
   after(0, () => cls("UIApplication").sharedApplication().call("launchApplicationWithIdentifier:suspended:", s.second, false));
@@ -447,10 +602,13 @@ function end(s) {
   if (s.ended) return;
   s.ended = true;
   if (live === s) live = null;
-  for (const key of [TY, "opacity"]) s.layer.call("removeAnimationForKey:", "SwipeLaunch." + key);
-  s.layer.call("setValue:forKeyPath:", 0, TY);
-  s.image.call("setAlpha:", s.alpha);
-  s.view.call("setIconLabelAlpha:", s.label);
+  still(s.image.layer, TY, SCALE, OPACITY, BLUR);
+  set(s.image.layer, TY, 0);
+  set(s.image.layer, SCALE, 1);
+  s.image.view.call("setAlpha:", s.alpha);
+  s.view.call("setIconLabelAlpha:", s.labelAlpha);
+  if (s.label) still(s.label.layer, OPACITY, BLUR);
+  for (const p of [s.image, s.label]) if (p && p.blurs) p.layer.call("setFilters:", null);
   s.view.layer().call("setZPosition:", s.z);
   if (s.reveal) s.reveal.removeFromSuperview();
 }
@@ -465,7 +623,7 @@ hook("SBIconView", "didMoveToWindow", (self, orig) => {
 
 hook("SBIconView", "setEditing:animated:", (self, orig, state) => {
   orig();
-  if (state !== editing) editingChanged();
+  if (state !== editing) checkEditing();
 });
 
 // In edit mode the drag starts almost at touch down and would cancel the tap.
@@ -484,7 +642,9 @@ hook("SBIconView", "gestureRecognizerShouldBegin:", (self, orig, g) => {
   if (live && live.launching) return false;
   // Not asking isShowingContextMenu: it is true from the start of a press. Once the
   // menu is really open, iOS has taken the touch away from here.
-  const [x, y] = g.call("translationInView:", self);
+  // The direction is the velocity's: the translation starts over here, often at 0.
+  let [x, y] = g.call("velocityInView:", self);
+  if (!x && !y) [x, y] = g.call("translationInView:", self);
   return y < 0 && -y > Math.abs(x) * 1.2 && !self.isEditing()
     && swipeable(self) && !!pairs[bundleOf(self)];
 });
@@ -507,13 +667,13 @@ hook("SBIconView", ACTION, (self, orig, g) => {
       // Measured from here, so the icon does not jump to the finger.
       g.call("setTranslation:inView:", [0, 0], self);
     } else if (live && !live.launching) {
-      const distance = Math.max(0, -g.call("translationInView:", self)[1]);
+      const distance = Math.max(0, live.start - g.call("translationInView:", self)[1]);
       if (state === 2) track(live, distance);
       else if (state === 3 && live.reveal) {
         // Where a flick would carry the icon counts, not just where it was let go.
         const velocity = -g.call("velocityInView:", self)[1];
-        if (distance + velocity * 0.099 >= REVEAL) launch(live); else settle(live);
-      } else if (state > 2) settle(live);
+        if (distance + velocity * 0.099 >= REVEAL) launch(live); else settle(live, velocity);
+      } else if (state > 2) settle(live, 0);
     }
   } catch (e) {
     log("swipe failed:", String(e));
@@ -541,10 +701,10 @@ onSwitch(state => {
   if (!on) {
     if (live) end(live);
     if (picker && picker.open) closePicker();
-    removeBadges();
+    for (const b in badges) dropBadge(badges[b]);
     editing = false;
     for (const g of taps) g.call("setEnabled:", false);
   }
   for (const g of recognizers) g.call("setEnabled:", on);
-  if (on) { attachAll(); editingChanged(); }
+  if (on) { attachAll(); checkEditing(); }
 });
