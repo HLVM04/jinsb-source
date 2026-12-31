@@ -1,0 +1,16 @@
+{
+ "name": "HLVM",
+ "description": "SwipeLaunch for jinsb.",
+ "packages": [
+  {
+   "id": "dk.hlvm.swipelaunch",
+   "name": "SwipeLaunch",
+   "version": "0.4.1",
+   "author": "HLVM",
+   "description": "Swipe up on a Home Screen icon to open a second app.",
+   "section": "Home Screen",
+   "file": "packages/dk.hlvm.swipelaunch-0.4.1.json",
+   "sha256": "17d94123a37b2a0cb2e8b4da6ff70d1e95d2f9635e62e40439486e26d51e9de8"
+  }
+ ]
+}

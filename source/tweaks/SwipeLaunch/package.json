@@ -1,0 +1,14 @@
+{
+  "id": "dk.hlvm.swipelaunch",
+  "name": "SwipeLaunch",
+  "version": "0.4.1",
+  "author": "HLVM",
+  "section": "Home Screen",
+  "description": "Swipe up on a Home Screen icon to open a second app.",
+  "prefs": [
+    { "key": "pairs", "title": "Apps", "kind": "text", "default": "com.apple.mobilenotes = com.apple.MobileAddressBook" },
+    { "kind": "note", "title": "Icon = the app a swipe up opens, separated by commas: Mail = App Store, Notes = Contacts. Use the names under the icons, or bundle identifiers." },
+    { "key": "fromIcon", "title": "Open from the revealed icon", "kind": "switch", "default": true },
+    { "kind": "note", "title": "If opening apps stutters, switch this off and inject again." }
+  ]
+}
