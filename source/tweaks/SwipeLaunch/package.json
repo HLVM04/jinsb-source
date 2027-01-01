@@ -1,7 +1,7 @@
 {
   "id": "dk.hlvm.swipelaunch",
   "name": "SwipeLaunch",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "author": "HLVM",
   "section": "Home Screen",
   "description": "Swipe up on a Home Screen icon to open a second app. In edit mode, tap an icon to choose it.",

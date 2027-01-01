@@ -688,7 +688,9 @@ function iconHidden(s, hidden) {
     if (s.moves > 1) after(0.2, () => watchLanding(s, turn));
     return;
   }
-  after(0, () => {
+  // An app that is sent home while it still opens turns around: SpringBoard shows the
+  // icon and hides it again at once. Only if it stays shown is the app done moving.
+  after(0.1, () => {
     if (turn !== s.turn || !/moving|open/.test(s.phase)) return;
     if (onHomeScreen(s.moves > 1)) turnBack(s); else s.phase = "open";
   });
